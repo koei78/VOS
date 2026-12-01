@@ -114,6 +114,9 @@
         </svg>
         見込み一括更新
       </button>
+      <button onclick="switchTab('createCustomer')" id="nav-createCustomer" class="nav-item">
+        顧客新規登録
+      </button>
       <button onclick="switchTab('download')" id="nav-download" class="nav-item">
         <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
@@ -237,6 +240,46 @@
 
     <!-- スクロールエリア -->
     <div class="flex-1 overflow-y-auto px-4 md:px-8 py-5 md:py-6">
+
+      <div id="tab-createCustomer" class="tab-panel fade-in hidden">
+        <form id="customer-form" onsubmit="registerCustomer(event)"
+              class="max-w-2xl bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-5">
+          <div>
+            <label class="label" for="customer-phone">電話番号</label>
+            <input class="input" id="customer-phone" name="phone" type="tel" required>
+          </div>
+          <div>
+            <label class="label" for="customer-shop">店名</label>
+            <input class="input" id="customer-shop" name="shopName" required>
+          </div>
+          <div>
+            <label class="label" for="customer-representative">代表者名</label>
+            <input class="input" id="customer-representative" name="representativeName" required>
+          </div>
+          <div>
+            <label class="label" for="customer-address">住所</label>
+            <input class="input" id="customer-address" name="address" required>
+          </div>
+          <div>
+            <label class="label" for="customer-memo">概要・備考（任意）</label>
+            <textarea class="input" id="customer-memo" name="memo" rows="4"></textarea>
+          </div>
+          <button id="customer-submit" class="btn-primary" type="submit">VOSに登録</button>
+          <p id="customer-result" class="text-sm" role="status"></p>
+        </form>
+        <form id="customer-import-form" onsubmit="importCustomers(event)"
+              class="mt-6 max-w-2xl bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-4">
+          <h2 class="font-semibold text-gray-800">ファイルから一括登録</h2>
+          <label class="label" for="customer-import-file">CSV・TSVファイル（1行目に列名）</label>
+          <input class="input" id="customer-import-file" type="file" accept=".csv,.tsv"
+                 onchange="previewCustomerImport(this)" required>
+          <div id="customer-import-columns" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3"></div>
+          <p id="customer-import-preview" class="text-sm text-gray-600 whitespace-pre-wrap"></p>
+          <button id="customer-import-submit" class="btn-primary" type="submit" disabled>選んだ列で一括登録</button>
+          <p id="customer-import-result" class="text-sm" role="status"></p>
+          <pre id="customer-import-log" class="text-sm whitespace-pre-wrap max-h-64 overflow-y-auto"></pre>
+        </form>
+      </div>
 
       <!-- ════ タブ: 見込み一括更新 ════ -->
       <div id="tab-update" class="tab-panel fade-in">
@@ -797,6 +840,7 @@
 <script>
 // ─── タブ ───────────────────────────────
 const TAB_META = {
+  createCustomer: { title:'顧客新規登録', sub:'Socio-VOS に顧客を追加' },
   update:   { title:'見込み一括更新',       sub:'電話番号リストからVOS顧客情報を一括更新' },
   download: { title:'通話履歴ダウンロード', sub:'指定期間の通話履歴CSVをダウンロード' },
   merge:    { title:'CSV マージ',           sub:'call_log.csv を cleaned_split.csv へ追記' },
@@ -870,6 +914,145 @@ function requireCred() {
     return null;
   }
   return cred;
+}
+
+async function registerCustomer(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = document.getElementById('customer-submit');
+  if (button.disabled || !ensureServerPage()) return;
+  const cred = requireCred();
+  if (!cred) return;
+
+  const result = document.getElementById('customer-result');
+  const fields = Object.fromEntries(new FormData(form));
+  button.disabled = true;
+  result.textContent = '登録中…';
+  try {
+    const response = await fetch({{ url_for('create_customer') | tojson }}, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...fields, ...cred }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) {
+      result.textContent = data.error || '登録結果を確認できませんでした';
+      return;
+    }
+    form.reset();
+    result.textContent = '顧客を登録しました';
+  } catch (_) {
+    result.textContent = '登録結果を確認できませんでした。再実行する前にVOSで電話番号を検索してください';
+  } finally {
+    button.disabled = false;
+  }
+}
+
+const customerImportFields = {
+  phone: ['電話番号', 'TEL', 'phone'],
+  shopName: ['店名', '店舗名', '顧客名', '会社名', 'shopName'],
+  representativeName: ['代表者名', '代表者', '申込者名', 'representativeName'],
+  address: ['住所', '所在地', 'address'],
+  memo: ['概要・備考', '概要', '備考', 'メモ', 'memo'],
+};
+
+async function previewCustomerImport(input) {
+  const columns = document.getElementById('customer-import-columns');
+  const preview = document.getElementById('customer-import-preview');
+  const result = document.getElementById('customer-import-result');
+  const submit = document.getElementById('customer-import-submit');
+  const file = input.files[0];
+  submit.disabled = true;
+  columns.replaceChildren();
+  columns.classList.add('hidden');
+  preview.textContent = '';
+  result.textContent = '';
+  document.getElementById('customer-import-log').textContent = '';
+  if (!file) return;
+
+  result.textContent = 'ファイルを読み込み中…';
+  try {
+    const body = new FormData();
+    body.append('file', file);
+    const response = await fetch({{ url_for('preview_customer_import') | tojson }}, { method: 'POST', body });
+    const data = await response.json();
+    if (input.files[0] !== file) return;
+    if (!response.ok) throw new Error(data.error);
+    for (const [key, aliases] of Object.entries(customerImportFields)) {
+      const label = document.createElement('label');
+      label.className = 'label';
+      label.textContent = aliases[0] + (key === 'memo' ? '（任意）' : '');
+      const select = document.createElement('select');
+      select.className = 'input';
+      select.name = key;
+      select.required = key !== 'memo';
+      select.add(new Option(key === 'memo' ? '取り込まない' : '列を選択', ''));
+      data.headers.forEach((header, index) =>
+        select.add(new Option(`${index + 1}列目 ${header || '（列名なし）'}`, String(index))));
+      for (const alias of aliases) {
+        const index = data.headers.findIndex(header => header.toLowerCase() === alias.toLowerCase());
+        if (index === -1) continue;
+        select.value = String(index);
+        break;
+      }
+      label.append(select);
+      columns.append(label);
+    }
+    columns.classList.remove('hidden');
+    preview.textContent = data.count + '件。先頭' + data.sample.length + '件のプレビュー\n' +
+      data.sample.map(row => row.join(' ｜ ')).join('\n');
+    result.textContent = '';
+    submit.disabled = false;
+  } catch (error) {
+    if (input.files[0] === file) result.textContent = error.message || 'ファイルを読み込めませんでした';
+  }
+}
+
+async function importCustomers(event) {
+  event.preventDefault();
+  const input = document.getElementById('customer-import-file');
+  const submit = document.getElementById('customer-import-submit');
+  const result = document.getElementById('customer-import-result');
+  const log = document.getElementById('customer-import-log');
+  if (submit.disabled || !ensureServerPage()) return;
+  const cred = requireCred();
+  if (!cred) return;
+  const selects = [...event.currentTarget.querySelectorAll('select')];
+  const mapping = Object.fromEntries(selects.filter(select => select.value !== '')
+    .map(select => [select.name, Number(select.value)]));
+  const body = new FormData();
+  body.append('file', input.files[0]);
+  body.append('mapping', JSON.stringify(mapping));
+  body.append('loginId', cred.loginId);
+  body.append('password', cred.password);
+  submit.disabled = input.disabled = true;
+  selects.forEach(select => { select.disabled = true; });
+  result.textContent = '一括登録を開始しています…';
+  log.textContent = '';
+  let submitted = false;
+  try {
+    const response = await fetch({{ url_for('import_customers') | tojson }}, { method: 'POST', body });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    submitted = true;
+    while (true) {
+      const progressResponse = await fetch('/api/job/' + encodeURIComponent(data.jobId));
+      if (!progressResponse.ok) throw new Error();
+      const progress = await progressResponse.json();
+      result.textContent = (progress.done ? '終了' : '登録中') +
+        `（全${progress.total}件、成功 ${progress.ok}、失敗・未確認 ${progress.ng}、スキップ ${progress.skipped}）`;
+      log.textContent = progress.logs.join('\n');
+      if (progress.done) break;
+      await new Promise(resolve => setTimeout(resolve, 900));
+    }
+  } catch (error) {
+    result.textContent = submitted
+      ? '進捗を取得できません。再実行する前にVOSで登録結果を確認してください'
+      : (error.message || '一括登録を開始できませんでした');
+  } finally {
+    submit.disabled = input.disabled = false;
+    selects.forEach(select => { select.disabled = false; });
+  }
 }
 
 function updateSidebarUser() {

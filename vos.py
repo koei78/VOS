@@ -7,7 +7,7 @@ import zipfile
 from bs4 import BeautifulSoup
 from bs4 import NavigableString
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 
 class VOSClient:
@@ -98,8 +98,115 @@ class VOSClient:
                 "プロキシが必要な環境では環境変数 VOS_USE_ENV_PROXY=1 を設定してください。"
             ) from e
 
+        # Socio-VOS opens these frames after authentication. Load them before
+        # issuing requests to protected customer pages.
+        landing_page = BeautifulSoup(r1.text, "html.parser")
+        for frame_path in ("/vos/leftMenu.do", "/vos/listExtraction.do"):
+            if landing_page.find("frame", src=frame_path):
+                self.session.get(urljoin(self.BASE, frame_path), headers={"User-Agent": ua}, timeout=15).raise_for_status()
+
         print("POST login:", r1.status_code)
         print("final url:", r1.url)
+
+    def insert(self, shop_name, apply_name, address, tel_num, memo=""):
+        """Register a customer using the Socio-VOS customer form."""
+        referer = (
+            f"{self.BASE}/vos//custom/create"
+            "?historyURI=2&backURI=customComplexSearch"
+            "&custBaseDepartId=0&custSecondGroupId=0"
+            "&custThreeGroupId=0&custBaseListId=0"
+        )
+
+        payload = {
+            "backURI":                    "customComplexSearch",
+            "historyURI":                 "2",
+            "parentCustId":               "",
+            "custCorporateId":            "",
+            "oldCustBaseId":              "",
+            "parentHouseHoldId":          "",
+            "custBaseName1":              shop_name,
+            "custBaseKana1":              "",
+            "custBaseZipCode":            "",
+            "custBaseAddrKana":           "",
+            "custBaseAddr2":              address,
+            "custBaseProvideClassify":    "",
+            "phoneBook":                  "",
+            "custBaseListId":             "38",
+            "custBaseJudge":              "",
+            "custBaseDepartId":           "7",
+            "custFirstUserId":            "",
+            "custSecondUserId":           "",
+            "custThreeUserId":            "",
+            "custNextCallDateTime":       "",
+            "custNextCallTime":           "",
+            "custBaseSituationRank":      "",
+            "custBaseStatus":             "",
+            "custBaseFaxDate":            "",
+            "custBaseFaxCondition":       "",
+            "custBaseSendDate":           "",
+            "custBaseSendPattern":        "",
+            "custBaseDeclineReason":      "",
+            "custBaseInvoiceNo":          "",
+            "custBasePreConfNgReason":    "",
+            "custBaseApplyName":          apply_name,
+            "custBaseApplyNameKana":      "",
+            "custBaseApplyZip":           "",
+            "custBaseApplyAddressKana":   "",
+            "custBaseApplyAddress":       "",
+            "custBaseApplyBuildingName":  "",
+            "custBaseParssDate":          "",
+            "custBaseParssTime":          "",
+            "custBasePaymentId":          "",
+            "custBaseContractNo":         "",
+            "custBaseEtId":               "",
+            "letterShipDate":             "",
+            "letterSlipNumber":           "",
+            "custBaseMemo1":              memo,
+            # 電話番号
+            "telIds":                     "",
+            "telNums":                    tel_num,
+            "telVersions":                "",
+            "telMemos":                   "",
+            # 携帯番号
+            "mobileIds":                  "",
+            "mobileNums":                 "",
+            "mobileVersions":             "",
+            "mobileMemos":                "",
+            # FAX
+            "faxIds":                     "",
+            "faxNums":                    "",
+            "faxVersions":                "",
+            "faxMemos":                   "",
+        }
+
+        headers = {
+            "User-Agent":              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36 Edg/146.0.0.0",
+            "Accept":                  "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language":         "ja,en;q=0.9",
+            "Content-Type":            "application/x-www-form-urlencoded",
+            "Origin":                  self.BASE,
+            "Referer":                 referer,
+            "Upgrade-Insecure-Requests": "1",
+        }
+
+        res = self.session.post(
+            f"{self.BASE}/vos//custom/insert/",
+            data=payload,
+            headers=headers,
+            allow_redirects=True,
+            timeout=30,
+        )
+
+        res.raise_for_status()
+        path = urlparse(res.url).path.lower().replace("//", "/")
+        page = BeautifulSoup(res.text, "html.parser")
+        if ("/login" in path or page.find("input", attrs={"name": "userPassword"})
+                or "セッション切れ" in page.get_text() or "ログインしていません" in page.get_text()):
+            raise ValueError("VOSにログインできませんでした。認証情報を確認してください")
+        if "/error" in path or path.rstrip("/").endswith("/custom/create"):
+            return False
+        return not page.select_one('form[action*="custom/insert"]')
+
 
     def get_user_options(self):
         """VOSの検索画面から現在の担当者一覧を取得する。"""

@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import zipfile
 import base64
+import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, date, timedelta
@@ -1133,6 +1134,165 @@ def api_time_conversion():
     response.headers["X-Processed-Phones"] = str(summary["processed"])
     response.headers["X-Matched-Phones"] = str(summary["matched"])
     return response
+
+
+CUSTOMER_REQUIRED_FIELDS = ("phone", "shopName", "representativeName", "address")
+CUSTOMER_IMPORT_FIELDS = (*CUSTOMER_REQUIRED_FIELDS, "memo")
+
+
+def customer_values(data):
+    fields = [data.get(key) for key in CUSTOMER_REQUIRED_FIELDS]
+    if any(not isinstance(value, str) or not value.strip() for value in fields):
+        raise ValueError("電話番号、店名、代表者名、住所をすべて入力してください")
+    phone, shop_name, representative_name, address = (value.strip() for value in fields)
+    memo = data.get("memo", "")
+    if not isinstance(memo, str):
+        raise ValueError("概要・備考は文字で入力してください")
+    phone = unicodedata.normalize("NFKC", phone)
+    phone = re.sub(r"[\s()‐‑−ー-]", "", phone)
+    if not re.fullmatch(r"0[0-9]{9,10}", phone) or not usable_vos_phone(phone):
+        raise ValueError("電話番号は0から始まる10桁または11桁で入力してください")
+    return phone, shop_name, representative_name, address, memo.strip()
+
+
+@app.post("/api/customers")
+def create_customer():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="登録内容を入力してください"), 400
+    try:
+        phone, shop_name, representative_name, address, memo = customer_values(data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+    login_id = data.get("loginId") or DEFAULT_LOGIN_ID
+    password = data.get("password") or DEFAULT_PASSWORD
+    if not all(isinstance(value, str) and value.strip() for value in (login_id, password)):
+        return jsonify(error="ログインIDとパスワードを入力してください"), 400
+
+    try:
+        vos = VOSClient(login_id.strip(), password)
+        with vos.session:
+            registered = vos.insert(shop_name, representative_name, address, phone, memo=memo)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 502
+    except (requests.RequestException, RuntimeError):
+        return jsonify(error="VOSから登録結果を確認できませんでした。再実行する前にVOSで電話番号を検索してください"), 502
+    if not registered:
+        return jsonify(error="登録を確認できませんでした。VOSで登録状況と入力内容を確認してください"), 502
+    return jsonify(ok=True), 201
+
+
+def read_customer_import(upload):
+    if not upload or not upload.filename.lower().endswith((".csv", ".tsv")):
+        raise ValueError("CSVまたはTSVファイルを選択してください")
+    size_limit = 5 * 1024 * 1024
+    raw = upload.stream.read(size_limit + 1)
+    if len(raw) > size_limit:
+        raise ValueError("5 MB以下のファイルを選択してください")
+    try:
+        contents = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            contents = raw.decode("cp932")
+        except UnicodeDecodeError as exc:
+            raise ValueError("UTF-8またはShift_JISのファイルを選択してください") from exc
+    delimiter = "\t" if upload.filename.lower().endswith(".tsv") else ","
+    reader = csv.reader(io.StringIO(contents, newline=""), delimiter=delimiter, strict=True)
+    try:
+        headers = [header.strip() for header in next(reader, [])]
+        if not any(headers):
+            raise ValueError("1行目に列名を入れてください")
+        rows = []
+        while True:
+            line = reader.line_num + 1
+            row = next(reader, None)
+            if row is None:
+                break
+            if any(value.strip() for value in row):
+                rows.append((line, row))
+    except csv.Error as exc:
+        raise ValueError("CSV・TSVの形式を確認してください") from exc
+    if not rows:
+        raise ValueError("登録するデータがありません")
+    return headers, rows
+
+
+@app.post("/api/customers/import/preview")
+def preview_customer_import():
+    try:
+        headers, rows = read_customer_import(request.files.get("file"))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(headers=headers, count=len(rows), sample=[row[:len(headers)] for _, row in rows[:3]])
+
+
+@app.post("/api/customers/import")
+def import_customers():
+    try:
+        headers, rows = read_customer_import(request.files.get("file"))
+        mapping = json.loads(request.form.get("mapping", "{}"))
+        if not isinstance(mapping, dict):
+            raise ValueError("登録項目に対応する列を指定してください")
+        columns = {key: mapping.get(key) for key in CUSTOMER_IMPORT_FIELDS}
+        if any(columns[key] is None for key in CUSTOMER_REQUIRED_FIELDS):
+            raise ValueError("電話番号、店名、代表者名、住所の列を指定してください")
+        selected = [column for column in columns.values() if column is not None]
+        if any(type(column) is not int or not 0 <= column < len(headers) for column in selected):
+            raise ValueError("ファイルにある列を指定してください")
+        if len(set(selected)) != len(selected):
+            raise ValueError("同じ列を複数の項目に指定できません")
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+
+    login_id = request.form.get("loginId", "").strip()
+    password = request.form.get("password", "")
+    if not login_id or not password:
+        return jsonify(error="ログインIDとパスワードを入力してください"), 400
+    job_id = new_job()
+    job = jobs[job_id]
+    job.update(total=len(rows), skipped=0)
+
+    def run():
+        seen = set()
+        remaining = len(rows)
+        try:
+            vos = VOSClient(login_id, password)
+            with vos.session:
+                for line, row in rows:
+                    try:
+                        if len(row) != len(headers):
+                            raise ValueError("列の数が見出しと一致しません")
+                        fields = {key: row[column] for key, column in columns.items() if column is not None}
+                        phone, shop, representative, address, memo = customer_values(fields)
+                    except ValueError as exc:
+                        job["ng"] += 1
+                        remaining -= 1
+                        job_log(job_id, f"{line}行目：{exc}")
+                        continue
+                    if phone in seen:
+                        remaining -= 1
+                        job["skipped"] += 1
+                        job_log(job_id, f"{line}行目：ファイル内で電話番号が重複しています")
+                        continue
+                    seen.add(phone)
+                    remaining -= 1
+                    try:
+                        registered = vos.insert(shop, representative, address, phone, memo=memo)
+                    except (ValueError, requests.RequestException, RuntimeError):
+                        job["ng"] += 1
+                        job_log(job_id, f"{line}行目：登録結果を確認できません。VOSで確認してから再実行してください")
+                        raise
+                    job["ok" if registered else "ng"] += 1
+                    job_log(job_id, f"{line}行目：{'登録しました' if registered else '登録を確認できませんでした'}")
+        except Exception:
+            job_log(job_id, "VOSへの接続または認証に問題が発生し、一括登録を中断しました")
+            job["skipped"] += remaining
+        finally:
+            job["done"] = True
+
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify(jobId=job_id), 202
 
 
 @app.route("/api/users", methods=["POST"])
