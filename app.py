@@ -1286,11 +1286,12 @@ def import_customers():
                                 job_log(job_id, f"{line}行目：同じ電話番号の顧客が複数いるためスキップしました")
                                 continue
                             if matches:
-                                registered = vos.update_customer(
-                                    matches[0], shop, representative, address, phone,
-                                    memo=memo if columns["memo"] is not None else None,
-                                )
-                                success_message = "既存顧客を上書きしました"
+                                registered = vos.fill_customer_representative(matches[0], representative, phone)
+                                if registered is None:
+                                    job["skipped"] += 1
+                                    job_log(job_id, f"{line}行目：代表者名が登録済みのためスキップしました")
+                                    continue
+                                success_message = "既存顧客の代表者名を補完しました"
                             else:
                                 registered = vos.insert(shop, representative, address, phone, memo=memo)
                                 success_message = "新規登録しました"

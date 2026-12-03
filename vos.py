@@ -218,7 +218,8 @@ class VOSClient:
             if item["value"].isdigit()
         ))
 
-    def update_customer(self, customer_id, shop_name, apply_name, address, phone, memo=None):
+    def fill_customer_representative(self, customer_id, apply_name, phone):
+        """Fill a blank applicant name. Return None if it already has a value."""
         edit_url = f"{self.BASE}/vos/custom/edit/{customer_id}"
         params = {"backURI": "customComplexSearch", "listId": ""}
 
@@ -238,18 +239,19 @@ class VOSClient:
         if phone not in phone_values:
             raise ValueError("既存顧客の電話番号が一致しません")
 
-        changes = {"custBaseName1": shop_name, "custBaseApplyName": apply_name, "custBaseAddr2": address}
-        if memo is not None:
-            changes["custBaseMemo1"] = memo
-        if any(not form.find(attrs={"name": name}) for name in changes):
-            raise ValueError("既存顧客の編集項目を確認できませんでした")
+        name_field = "custBaseApplyName"
+        current_name = form.select_one(f'input[name="{name_field}"]')
+        if not current_name:
+            raise ValueError("既存顧客の代表者名欄を確認できませんでした")
+        if current_name.get("value", "").strip():
+            return None
 
         fields = []
         for control in form.select("input[name], select[name], textarea[name]"):
             if control.has_attr("disabled") or control.find_parent("fieldset", disabled=True):
                 continue
             name = control["name"]
-            if name in changes:
+            if name == name_field:
                 continue
             if control.name == "select":
                 options = [option for option in control.find_all("option") if not option.has_attr("disabled")]
@@ -266,7 +268,7 @@ class VOSClient:
                 if kind in {"checkbox", "radio"} and not control.has_attr("checked"):
                     continue
                 fields.append((name, control.get("value", "on" if kind in {"checkbox", "radio"} else "")))
-        fields.extend(changes.items())
+        fields.append((name_field, apply_name))
         response = self.session.post(
             f"{self.BASE}/vos/custom/update/",
             files=[(name, (None, value)) for name, value in fields],
@@ -274,15 +276,8 @@ class VOSClient:
             timeout=30,
         )
         response.raise_for_status()
-        saved = load_form()
-        for name, value in changes.items():
-            field = saved.find(attrs={"name": name})
-            if not field:
-                return False
-            actual = field.text if field.name == "textarea" else field.get("value", "")
-            if actual.replace("\r\n", "\n").strip() != value.replace("\r\n", "\n").strip():
-                return False
-        return True
+        saved_name = load_form().select_one(f'input[name="{name_field}"]')
+        return bool(saved_name and saved_name.get("value", "").strip() == apply_name)
 
 
     def get_user_options(self):
