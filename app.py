@@ -1138,6 +1138,7 @@ def api_time_conversion():
 
 CUSTOMER_REQUIRED_FIELDS = ("phone", "shopName", "representativeName", "address")
 CUSTOMER_IMPORT_FIELDS = (*CUSTOMER_REQUIRED_FIELDS, "memo")
+customer_import_write_lock = threading.Lock()
 
 
 def customer_values(data):
@@ -1278,13 +1279,27 @@ def import_customers():
                     seen.add(phone)
                     remaining -= 1
                     try:
-                        registered = vos.insert(shop, representative, address, phone, memo=memo)
+                        with customer_import_write_lock:
+                            matches = vos.matching_customer_ids(phone)
+                            if len(matches) > 1:
+                                job["skipped"] += 1
+                                job_log(job_id, f"{line}行目：同じ電話番号の顧客が複数いるためスキップしました")
+                                continue
+                            if matches:
+                                registered = vos.update_customer(
+                                    matches[0], shop, representative, address, phone,
+                                    memo=memo if columns["memo"] is not None else None,
+                                )
+                                success_message = "既存顧客を上書きしました"
+                            else:
+                                registered = vos.insert(shop, representative, address, phone, memo=memo)
+                                success_message = "新規登録しました"
                     except (ValueError, requests.RequestException, RuntimeError):
                         job["ng"] += 1
                         job_log(job_id, f"{line}行目：登録結果を確認できません。VOSで確認してから再実行してください")
                         raise
                     job["ok" if registered else "ng"] += 1
-                    job_log(job_id, f"{line}行目：{'登録しました' if registered else '登録を確認できませんでした'}")
+                    job_log(job_id, f"{line}行目：{success_message if registered else '登録結果を確認できませんでした'}")
         except Exception:
             job_log(job_id, "VOSへの接続または認証に問題が発生し、一括登録を中断しました")
             job["skipped"] += remaining

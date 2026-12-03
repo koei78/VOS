@@ -207,6 +207,83 @@ class VOSClient:
             return False
         return not page.select_one('form[action*="custom/insert"]')
 
+    def matching_customer_ids(self, phone):
+        page = BeautifulSoup(self.select(phone), "html.parser")
+        if not page.select_one('form[name="customComplexSearchActionForm"] input[name="custTelNum"]'):
+            raise ValueError("VOSの検索結果を取得できませんでした")
+        if not page.select_one("#result_list_id, #result_msg_zone"):
+            raise ValueError("VOSの検索結果を確認できませんでした")
+        return list(dict.fromkeys(
+            item["value"] for item in page.select('input[name="chk_id"][value]')
+            if item["value"].isdigit()
+        ))
+
+    def update_customer(self, customer_id, shop_name, apply_name, address, phone, memo=None):
+        edit_url = f"{self.BASE}/vos/custom/edit/{customer_id}"
+        params = {"backURI": "customComplexSearch", "listId": ""}
+
+        def load_form():
+            response = self.session.get(edit_url, params=params, timeout=20)
+            response.raise_for_status()
+            page = BeautifulSoup(response.text, "html.parser")
+            form = page.select_one('form[name="customActionForm"]')
+            id_field = form and form.select_one('input[name="custBaseId"]')
+            if not id_field or id_field.get("value") != customer_id:
+                raise ValueError("既存顧客の編集画面を確認できませんでした")
+            return form
+
+        form = load_form()
+        phone_values = [re.sub(r"[^0-9]", "", field.get("value", ""))
+                        for field in form.select('input[name="telNums"], input[name="mobileNums"]')]
+        if phone not in phone_values:
+            raise ValueError("既存顧客の電話番号が一致しません")
+
+        changes = {"custBaseName1": shop_name, "custBaseApplyName": apply_name, "custBaseAddr2": address}
+        if memo is not None:
+            changes["custBaseMemo1"] = memo
+        if any(not form.find(attrs={"name": name}) for name in changes):
+            raise ValueError("既存顧客の編集項目を確認できませんでした")
+
+        fields = []
+        for control in form.select("input[name], select[name], textarea[name]"):
+            if control.has_attr("disabled") or control.find_parent("fieldset", disabled=True):
+                continue
+            name = control["name"]
+            if name in changes:
+                continue
+            if control.name == "select":
+                options = [option for option in control.find_all("option") if not option.has_attr("disabled")]
+                selected = [option for option in options if option.has_attr("selected")]
+                if not selected and not control.has_attr("multiple"):
+                    selected = options[:1]
+                fields.extend((name, option.get("value", option.text)) for option in selected)
+            elif control.name == "textarea":
+                fields.append((name, control.text))
+            else:
+                kind = control.get("type", "text").lower()
+                if kind in {"submit", "button", "image", "reset", "file"}:
+                    continue
+                if kind in {"checkbox", "radio"} and not control.has_attr("checked"):
+                    continue
+                fields.append((name, control.get("value", "on" if kind in {"checkbox", "radio"} else "")))
+        fields.extend(changes.items())
+        response = self.session.post(
+            f"{self.BASE}/vos/custom/update/",
+            files=[(name, (None, value)) for name, value in fields],
+            headers={"Referer": edit_url, "Origin": self.BASE},
+            timeout=30,
+        )
+        response.raise_for_status()
+        saved = load_form()
+        for name, value in changes.items():
+            field = saved.find(attrs={"name": name})
+            if not field:
+                return False
+            actual = field.text if field.name == "textarea" else field.get("value", "")
+            if actual.replace("\r\n", "\n").strip() != value.replace("\r\n", "\n").strip():
+                return False
+        return True
+
 
     def get_user_options(self):
         """VOSの検索画面から現在の担当者一覧を取得する。"""
@@ -578,7 +655,7 @@ class VOSClient:
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36 Edg/146.0.0.0"
 
         # 検索ページをGETしてからPOST
-        self.session.get(self.SEARCH_PAGE, headers={"User-Agent": ua})
+        self.session.get(self.SEARCH_PAGE, headers={"User-Agent": ua}, timeout=20).raise_for_status()
 
         search_payload = self._search_payload(tel)
 
@@ -591,8 +668,10 @@ class VOSClient:
                 "Referer": self.SEARCH_PAGE,
                 "Content-Type": "application/x-www-form-urlencoded",
             },
+            timeout=30,
         )
 
+        res.raise_for_status()
         return res.text
 
     def _search_payload(self, tel):
