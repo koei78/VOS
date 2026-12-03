@@ -1295,14 +1295,18 @@ def import_customers():
                             else:
                                 registered = vos.insert(shop, representative, address, phone, memo=memo)
                                 success_message = "新規登録しました"
-                    except (ValueError, requests.RequestException, RuntimeError):
+                    except ValueError as exc:
+                        job["ng"] += 1
+                        job_log(job_id, f"{line}行目：{exc}")
+                        raise
+                    except (requests.RequestException, RuntimeError):
                         job["ng"] += 1
                         job_log(job_id, f"{line}行目：登録結果を確認できません。VOSで確認してから再実行してください")
                         raise
                     job["ok" if registered else "ng"] += 1
                     job_log(job_id, f"{line}行目：{success_message if registered else '登録結果を確認できませんでした'}")
         except Exception:
-            job_log(job_id, "VOSへの接続または認証に問題が発生し、一括登録を中断しました")
+            job_log(job_id, "一括登録を中断しました。残りの行は処理していません")
             job["skipped"] += remaining
         finally:
             job["done"] = True

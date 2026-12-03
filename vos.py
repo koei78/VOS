@@ -209,14 +209,15 @@ class VOSClient:
 
     def matching_customer_ids(self, phone):
         page = BeautifulSoup(self.select(phone), "html.parser")
-        if not page.select_one('form[name="customComplexSearchActionForm"] input[name="custTelNum"]'):
+        # The search POST returns a results view without the search inputs.
+        if not page.select_one('form[name="customComplexSearchActionForm"]'):
             raise ValueError("VOSの検索結果を取得できませんでした")
         if not page.select_one("#result_list_id, #result_msg_zone"):
             raise ValueError("VOSの検索結果を確認できませんでした")
-        return list(dict.fromkeys(
-            item["value"] for item in page.select('input[name="chk_id"][value]')
-            if item["value"].isdigit()
-        ))
+        ids = [item.get("value", "") for item in page.select('input[name="chk_id"]')]
+        if any(not value.isascii() or not value.isdigit() for value in ids):
+            raise ValueError("VOSの検索結果から顧客IDを確認できませんでした")
+        return list(dict.fromkeys(ids))
 
     def fill_customer_representative(self, customer_id, apply_name, phone):
         """Fill a blank applicant name. Return None if it already has a value."""
