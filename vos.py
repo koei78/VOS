@@ -213,7 +213,7 @@ class VOSClient:
         return not page.select_one('form[action*="custom/insert"]')
 
     def matching_customer_ids(self, phone):
-        page = BeautifulSoup(self.select(phone), "html.parser")
+        page = BeautifulSoup(self.select(phone, all_departments=True), "html.parser")
         # The search POST returns a results view without the search inputs.
         if not page.select_one('form[name="customComplexSearchActionForm"]'):
             raise ValueError("VOSの検索結果を取得できませんでした")
@@ -222,6 +222,8 @@ class VOSClient:
         ids = [item.get("value", "") for item in page.select('input[name="chk_id"]')]
         if any(not value.isascii() or not value.isdigit() for value in ids):
             raise ValueError("VOSの検索結果から顧客IDを確認できませんでした")
+        if not ids and "該当するデータが存在しません" not in page.get_text(" ", strip=True):
+            raise ValueError("VOSで未登録と確認できなかったため、重複防止のため登録を停止しました")
         return list(dict.fromkeys(ids))
 
     def fill_customer_representative(self, customer_id, apply_name, phone):
@@ -655,13 +657,16 @@ class VOSClient:
     # ======================
     # selectだけ何度でも取得
     # ======================
-    def select(self, tel):
+    def select(self, tel, *, all_departments=False):
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36 Edg/146.0.0.0"
 
         # 検索ページをGETしてからPOST
         self.session.get(self.SEARCH_PAGE, headers={"User-Agent": ua}, timeout=20).raise_for_status()
 
         search_payload = self._search_payload(tel)
+        if all_departments:
+            for field in ("custBaseDepartId", "custBaseLastCallLogDepartId", "projectUserGroupId"):
+                search_payload[field] = "0"
 
         res = self.session.post(
             self.SEARCH_POST,

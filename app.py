@@ -1138,7 +1138,27 @@ def api_time_conversion():
 
 CUSTOMER_REQUIRED_FIELDS = ("phone", "shopName", "representativeName", "address")
 CUSTOMER_IMPORT_FIELDS = (*CUSTOMER_REQUIRED_FIELDS, "memo")
-customer_import_write_lock = threading.Lock()
+customer_write_lock = threading.Lock()
+unconfirmed_customer_inserts = set()
+
+
+def customer_matches(vos, phone):
+    matches = vos.matching_customer_ids(phone)
+    if matches:
+        unconfirmed_customer_inserts.discard(phone)
+    elif phone in unconfirmed_customer_inserts:
+        raise ValueError("前回の新規登録結果を確認できないため、同じ電話番号の再登録を停止しました")
+    return matches
+
+
+def insert_customer_and_verify(vos, phone, shop, representative, address, memo):
+    # A timeout or unexpected response can occur after VOS has saved the row.
+    unconfirmed_customer_inserts.add(phone)
+    vos.insert(shop, representative, address, phone, memo=memo)
+    matches = vos.matching_customer_ids(phone)
+    if matches:
+        unconfirmed_customer_inserts.discard(phone)
+    return len(matches) == 1
 
 
 def customer_values(data):
@@ -1174,7 +1194,10 @@ def create_customer():
     try:
         vos = VOSClient(login_id.strip(), password)
         with vos.session:
-            registered = vos.insert(shop_name, representative_name, address, phone, memo=memo)
+            with customer_write_lock:
+                if customer_matches(vos, phone):
+                    return jsonify(error="この電話番号はすでにVOSに登録されています"), 409
+                registered = insert_customer_and_verify(vos, phone, shop_name, representative_name, address, memo)
     except ValueError as exc:
         return jsonify(error=str(exc)), 502
     except (requests.RequestException, RuntimeError):
@@ -1279,8 +1302,8 @@ def import_customers():
                     seen.add(phone)
                     remaining -= 1
                     try:
-                        with customer_import_write_lock:
-                            matches = vos.matching_customer_ids(phone)
+                        with customer_write_lock:
+                            matches = customer_matches(vos, phone)
                             if len(matches) > 1:
                                 job["skipped"] += 1
                                 job_log(job_id, f"{line}行目：同じ電話番号の顧客が複数いるためスキップしました")
@@ -1294,7 +1317,7 @@ def import_customers():
                                 success_message = "既存顧客の代表者名を補完しました"
                                 failure_message = "保存後も代表者名が反映されていません。VOSの顧客編集画面で確認してください"
                             else:
-                                registered = vos.insert(shop, representative, address, phone, memo=memo)
+                                registered = insert_customer_and_verify(vos, phone, shop, representative, address, memo)
                                 success_message = "新規登録しました"
                                 failure_message = "新規登録の結果を確認できませんでした"
                     except CustomerPhoneMismatch as exc:
