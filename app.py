@@ -20,7 +20,7 @@ import requests
 
 from carrier_lookup import FixedLineCarrierLookup
 from phone_history_converter import ConversionError, convert_customer_csv, spreadsheet_phone
-from vos import VOSClient
+from vos import CustomerPhoneMismatch, VOSClient
 
 
 carrier_lookup = FixedLineCarrierLookup()
@@ -1292,9 +1292,15 @@ def import_customers():
                                     job_log(job_id, f"{line}行目：代表者名が登録済みのためスキップしました")
                                     continue
                                 success_message = "既存顧客の代表者名を補完しました"
+                                failure_message = "保存後も代表者名が反映されていません。VOSの顧客編集画面で確認してください"
                             else:
                                 registered = vos.insert(shop, representative, address, phone, memo=memo)
                                 success_message = "新規登録しました"
+                                failure_message = "新規登録の結果を確認できませんでした"
+                    except CustomerPhoneMismatch as exc:
+                        job["skipped"] += 1
+                        job_log(job_id, f"{line}行目：{exc}")
+                        continue
                     except ValueError as exc:
                         job["ng"] += 1
                         job_log(job_id, f"{line}行目：{exc}")
@@ -1304,7 +1310,7 @@ def import_customers():
                         job_log(job_id, f"{line}行目：登録結果を確認できません。VOSで確認してから再実行してください")
                         raise
                     job["ok" if registered else "ng"] += 1
-                    job_log(job_id, f"{line}行目：{success_message if registered else '登録結果を確認できませんでした'}")
+                    job_log(job_id, f"{line}行目：{success_message if registered else failure_message}")
         except Exception:
             job_log(job_id, "一括登録を中断しました。残りの行は処理していません")
             job["skipped"] += remaining

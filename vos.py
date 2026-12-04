@@ -2,12 +2,17 @@ import csv
 import io
 import os
 import requests
+import unicodedata
 import zipfile
 
 from bs4 import BeautifulSoup
 from bs4 import NavigableString
 import re
 from urllib.parse import urljoin, urlparse
+
+
+class CustomerPhoneMismatch(ValueError):
+    """The search result's edit form does not contain the requested number."""
 
 
 class VOSClient:
@@ -235,10 +240,10 @@ class VOSClient:
             return form
 
         form = load_form()
-        phone_values = [re.sub(r"[^0-9]", "", field.get("value", ""))
+        phone_values = [re.sub(r"[^0-9]", "", unicodedata.normalize("NFKC", field.get("value", "")))
                         for field in form.select('input[name="telNums"], input[name="mobileNums"]')]
         if phone not in phone_values:
-            raise ValueError("既存顧客の電話番号が一致しません")
+            raise CustomerPhoneMismatch("検索結果の顧客と電話番号が一致しないためスキップしました")
 
         name_field = "custBaseApplyName"
         current_name = form.select_one(f'input[name="{name_field}"]')
@@ -271,12 +276,15 @@ class VOSClient:
                 fields.append((name, control.get("value", "on" if kind in {"checkbox", "radio"} else "")))
         fields.append((name_field, apply_name))
         response = self.session.post(
-            f"{self.BASE}/vos/custom/update/",
+            f"{self.BASE}/vos//custom/update/",
             files=[(name, (None, value)) for name, value in fields],
             headers={"Referer": edit_url, "Origin": self.BASE},
             timeout=30,
         )
         response.raise_for_status()
+        save_page = BeautifulSoup(response.text, "html.parser")
+        if "/login" in urlparse(response.url).path or save_page.select_one('input[name="userPassword"]'):
+            raise ValueError("代表者名の保存中にVOSのログインが切れました")
         saved_name = load_form().select_one(f'input[name="{name_field}"]')
         return bool(saved_name and saved_name.get("value", "").strip() == apply_name)
 
