@@ -239,9 +239,9 @@ class VOSClient:
             id_field = form and form.select_one('input[name="custBaseId"]')
             if not id_field or id_field.get("value") != customer_id:
                 raise ValueError("既存顧客の編集画面を確認できませんでした")
-            return form
+            return form, response.url
 
-        form = load_form()
+        form, form_url = load_form()
         phone_values = [re.sub(r"[^0-9]", "", unicodedata.normalize("NFKC", field.get("value", "")))
                         for field in form.select('input[name="telNums"], input[name="mobileNums"]')]
         if phone not in phone_values:
@@ -254,12 +254,25 @@ class VOSClient:
         if current_name.get("value", "").strip():
             return None
 
+        # Match selecting 「何もしない」 and pressing 「更新して次へ」 in VOS.
+        changes = {
+            name_field: apply_name,
+            "callLog": "3",
+            "createCallLogShow": "false",
+            "latestCallLogShow": "false",
+            "nothingCallLogShow": "true",
+        }
+        status = form.select_one('select[name="custBaseStatus"]')
+        status_option = status and (status.select_one("option[selected]") or status.select_one("option"))
+        status_value = status_option.get("value", "") if status_option else ""
+        if status:
+            changes["custBaseStatus"] = status_value
         fields = []
         for control in form.select("input[name], select[name], textarea[name]"):
             if control.has_attr("disabled") or control.find_parent("fieldset", disabled=True):
                 continue
             name = control["name"]
-            if name == name_field:
+            if name in changes:
                 continue
             if control.name == "select":
                 options = [option for option in control.find_all("option") if not option.has_attr("disabled")]
@@ -276,18 +289,20 @@ class VOSClient:
                 if kind in {"checkbox", "radio"} and not control.has_attr("checked"):
                     continue
                 fields.append((name, control.get("value", "on" if kind in {"checkbox", "radio"} else "")))
-        fields.append((name_field, apply_name))
+        fields.extend(changes.items())
         response = self.session.post(
-            f"{self.BASE}/vos//custom/update/",
+            f"{self.BASE}/vos//custom/updateNext",
+            params={"listId": "", "custBaseStatusVal": status_value},
             files=[(name, (None, value)) for name, value in fields],
-            headers={"Referer": edit_url, "Origin": self.BASE},
+            headers={"Referer": form_url, "Origin": self.BASE},
             timeout=30,
         )
         response.raise_for_status()
         save_page = BeautifulSoup(response.text, "html.parser")
         if "/login" in urlparse(response.url).path or save_page.select_one('input[name="userPassword"]'):
             raise ValueError("代表者名の保存中にVOSのログインが切れました")
-        saved_name = load_form().select_one(f'input[name="{name_field}"]')
+        saved_form, _ = load_form()
+        saved_name = saved_form.select_one(f'input[name="{name_field}"]')
         return bool(saved_name and saved_name.get("value", "").strip() == apply_name)
 
 
