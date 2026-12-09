@@ -15,6 +15,10 @@ class CustomerPhoneMismatch(ValueError):
     """The search result's edit form does not contain the requested number."""
 
 
+class VOSSessionExpired(ValueError):
+    """Socio-VOS explicitly requested a new login."""
+
+
 class VOSClient:
 
     BASE = "https://line005.socio-vos.com"
@@ -45,7 +49,7 @@ class VOSClient:
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
         try:
-            r0 = self.session.get(self.LOGIN_URL, headers={"User-Agent": ua})
+            r0 = self.session.get(self.LOGIN_URL, headers={"User-Agent": ua}, timeout=20)
             print("GET login:", r0.status_code, "cookies:", self.session.cookies.get_dict())
             soup = BeautifulSoup(r0.text, "html.parser")
             form = soup.find("form")
@@ -68,6 +72,7 @@ class VOSClient:
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
                 allow_redirects=True,
+                timeout=20,
             )
 
             if "goOnLogin" in r1.text:
@@ -95,6 +100,7 @@ class VOSClient:
                         "Content-Type": "application/x-www-form-urlencoded",
                     },
                     allow_redirects=True,
+                    timeout=20,
                 )
         except requests.exceptions.ProxyError as e:
             raise RuntimeError(
@@ -214,6 +220,9 @@ class VOSClient:
 
     def matching_customer_ids(self, phone):
         page = BeautifulSoup(self.select(phone, all_departments=True), "html.parser")
+        message = page.get_text(" ", strip=True)
+        if "セッション切れ" in message or "ログインしていません" in message or page.select_one('input[name="userPassword"][type="password"]'):
+            raise VOSSessionExpired("VOSのセッションが切れました")
         # The search POST returns a results view without the search inputs.
         if not page.select_one('form[name="customComplexSearchActionForm"]'):
             raise ValueError("VOSの検索結果を取得できませんでした")
@@ -222,7 +231,7 @@ class VOSClient:
         ids = [item.get("value", "") for item in page.select('input[name="chk_id"]')]
         if any(not value.isascii() or not value.isdigit() for value in ids):
             raise ValueError("VOSの検索結果から顧客IDを確認できませんでした")
-        if not ids and "該当するデータが存在しません" not in page.get_text(" ", strip=True):
+        if not ids and "該当するデータが存在しません" not in message:
             raise ValueError("VOSで未登録と確認できなかったため、重複防止のため登録を停止しました")
         return list(dict.fromkeys(ids))
 

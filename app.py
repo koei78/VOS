@@ -10,7 +10,9 @@ import tempfile
 import zipfile
 import base64
 import unicodedata
+import time
 from collections import defaultdict
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, date, timedelta
 from flask import Flask, render_template, request, jsonify, send_file
@@ -20,7 +22,7 @@ import requests
 
 from carrier_lookup import FixedLineCarrierLookup
 from phone_history_converter import ConversionError, convert_customer_csv, spreadsheet_phone
-from vos import CustomerPhoneMismatch, VOSClient
+from vos import CustomerPhoneMismatch, VOSClient, VOSSessionExpired
 
 
 carrier_lookup = FixedLineCarrierLookup()
@@ -1275,14 +1277,16 @@ def import_customers():
         return jsonify(error="ログインIDとパスワードを入力してください"), 400
     job_id = new_job()
     job = jobs[job_id]
-    job.update(total=len(rows), skipped=0)
+    job.update(total=len(rows), skipped=0, unprocessed=0)
 
     def run():
         seen = set()
         remaining = len(rows)
+        consecutive_errors = 0
         try:
-            vos = VOSClient(login_id, password)
-            with vos.session:
+            with ExitStack() as sessions:
+                vos = VOSClient(login_id, password)
+                sessions.enter_context(vos.session)
                 for line, row in rows:
                     try:
                         if len(row) != len(headers):
@@ -1301,42 +1305,63 @@ def import_customers():
                         continue
                     seen.add(phone)
                     remaining -= 1
+                    phase = "検索"
                     try:
                         with customer_write_lock:
-                            matches = customer_matches(vos, phone)
+                            try:
+                                matches = customer_matches(vos, phone)
+                            except VOSSessionExpired:
+                                vos.session.close()
+                                vos = VOSClient(login_id, password)
+                                sessions.enter_context(vos.session)
+                                matches = customer_matches(vos, phone)
+                            except (requests.Timeout, requests.ConnectionError):
+                                time.sleep(1)
+                                matches = customer_matches(vos, phone)
                             if len(matches) > 1:
+                                consecutive_errors = 0
                                 job["skipped"] += 1
                                 job_log(job_id, f"{line}行目：同じ電話番号の顧客が複数いるためスキップしました")
                                 continue
                             if matches:
+                                phase = "代表者名の補完"
                                 registered = vos.fill_customer_representative(matches[0], representative, phone)
                                 if registered is None:
+                                    consecutive_errors = 0
                                     job["skipped"] += 1
                                     job_log(job_id, f"{line}行目：代表者名が登録済みのためスキップしました")
                                     continue
                                 success_message = "既存顧客の代表者名を補完しました"
                                 failure_message = "保存後も代表者名が反映されていません。VOSの顧客編集画面で確認してください"
                             else:
+                                phase = "新規登録"
                                 registered = insert_customer_and_verify(vos, phone, shop, representative, address, memo)
                                 success_message = "新規登録しました"
                                 failure_message = "新規登録の結果を確認できませんでした"
                     except CustomerPhoneMismatch as exc:
+                        consecutive_errors = 0
                         job["skipped"] += 1
                         job_log(job_id, f"{line}行目：{exc}")
                         continue
-                    except ValueError as exc:
+                    except (ValueError, requests.RequestException, RuntimeError) as exc:
                         job["ng"] += 1
-                        job_log(job_id, f"{line}行目：{exc}")
-                        raise
-                    except (requests.RequestException, RuntimeError):
-                        job["ng"] += 1
-                        job_log(job_id, f"{line}行目：登録結果を確認できません。VOSで確認してから再実行してください")
-                        raise
+                        consecutive_errors += 1
+                        if isinstance(exc, ValueError):
+                            detail = str(exc)
+                        else:
+                            detail = "VOSとの通信に失敗しました"
+                        if phase != "検索":
+                            detail += "。結果が不明なため再送せず、次の行へ進みます"
+                        job_log(job_id, f"{line}行目：{phase}：{detail}")
+                        if consecutive_errors >= 3 or isinstance(exc, VOSSessionExpired):
+                            raise
+                        continue
                     job["ok" if registered else "ng"] += 1
+                    consecutive_errors = 0
                     job_log(job_id, f"{line}行目：{success_message if registered else failure_message}")
         except Exception:
             job_log(job_id, "一括登録を中断しました。残りの行は処理していません")
-            job["skipped"] += remaining
+            job["unprocessed"] = remaining
         finally:
             job["done"] = True
 

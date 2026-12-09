@@ -1041,7 +1041,8 @@ async function importCustomers(event) {
       if (!progressResponse.ok) throw new Error();
       const progress = await progressResponse.json();
       result.textContent = (progress.done ? '終了' : '登録中') +
-        `（全${progress.total}件、成功 ${progress.ok}、失敗・未確認 ${progress.ng}、スキップ ${progress.skipped}）`;
+        `（全${progress.total}件、成功 ${progress.ok}、失敗・未確認 ${progress.ng}、スキップ ${progress.skipped}` +
+        (progress.unprocessed ? `、未処理 ${progress.unprocessed}` : '') + '）';
       log.textContent = progress.logs.join('\n');
       if (progress.done) break;
       await new Promise(resolve => setTimeout(resolve, 900));
